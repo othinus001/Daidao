@@ -12,6 +12,24 @@
 # 已知问题  
 没有问题,大概  
 如果有发现其他问题，请立刻联系我或提issues！
+
+#### 11-29 更新（适配 yobot_remix-stable，不再需要 wkhtmltopdf）
+##### 之前插件为什么"不报错但什么都不回"：yobot 重构把 battle.py 拆成 components 之后，旧版加在 battle.py 里的 `clan/<gid>/daidao/api/` 路由没了，插件一直在 404，异常被吞掉了  
+##### 现在改用 yobot 官方 `clan/<gid>/statistics/api/`（走 apikey，需要在 yobot 后台把该群的 api 打开），不再改 yobot 任何代码，yobot 升级不会失效  
+##### boss 满血改为直接读 yobot_config.json（level_by_cycle + boss 三段配置），自动跟随你改的血量  
+##### 图片改用 PIL 直接绘制（img_table.py），**不再需要 imgkit 和 wkhtmltopdf**，出图从秒级降到十几毫秒  
+##### 进度表顶部新增状态带：1~5 号各自所在周目、剩余血量、长条百分比（绿/橙/红）  
+##### 1~5 号是并行挑战的，不存在"当前 BOSS"，所以合刀、一穿二的**血量改为必填**，不再自动取  
+##### 修复：日服群 4 点清不掉数据、SL 指令无人 @ 时崩溃、进度表成员行错位 IndexError、接口出错时静默无响应  
+##### 优化：一条命令只请求一次接口（原来两次），3 秒内复用结果  
+##### 依赖：`pip install pillow html-table aiohttp`（imgkit 变成可选，装了也不会用）
+
+#### 安装方法（新版）  
+1. 把 `daidao.py` 和 `img_table.py` 一起复制到 `modules/daidao/`（或你现有的 `modules/Daidao/`），在 `__bot__.py` 里开启  
+2. `pip install pillow html-table aiohttp`  
+3. **不需要**改动 yobot，**不需要** battle.py，**不需要** wkhtmltopdf  
+4. yobot 是独立版（不是 hoshino 缝合）的话，在 `daidao.py` 里填 `yobot_url`  
+5. yobot 后台 → 该群设置 → 打开 api（privacy 的 api 位），否则插件会提示"yobot 接口没通"
 #### 09-06更新
 ##### 修复尾刀代刀不正常问题，这么重要一直没人提，只能说代刀难道真的没人用？  
 ##### 增加新功能@公会成员 想说的话，因为我公会退坑的多为了不影响其他人  
@@ -29,7 +47,7 @@
 5.记录锁助战情况  
 6.不用登录网页也能看出刀记录/代刀记录  
 7.一键提醒所有未出刀的取代@全体  
-8.合刀一穿二计算，优点是当前boss不用填血量，别人写的太复杂了只好自己写了  
+8.合刀一穿二计算，血量必填（现在 1~5 号是并行挑战的，没有"当前boss"可以自动取）  
 9.联系公会成员，无需影响其他群友  
 10.（待定）到时可能看一下是否适配了各种yobot魔改版,如果你的魔改版没问题提个issue告诉我   
 
@@ -61,7 +79,7 @@
 |一穿二 剩余时间s 目标时间s boss血量(不填默认当前boss) |计算一穿二，自动获取服务器，可以手动输入血量，也可以自动获取血量
 每天五点（日服四点）会清空所有数据！
 
-# 安装方法：  
+# 安装方法（旧版本，已不适用，请照上面的"安装方法（新版）"）：  
 yobot源码版用户：  
 1.复制daidao.py到modules\daidao\后在_bot_.py中开启   
 2.pip install imgkit和pip install html-table两个依赖  

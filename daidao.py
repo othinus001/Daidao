@@ -3,6 +3,7 @@ import base64
 import os
 import aiohttp
 import random
+import time as _time
 import sqlite3
 import math
 from datetime import datetime, timedelta
@@ -21,8 +22,43 @@ from hoshino import sucmd,config,get_bot
 from hoshino.typing import NoticeSession
 from multiprocessing import Pool
 import requests
-import imgkit
+import sys
+try:
+    import imgkit
+except Exception:            # 没装 wkhtmltoimage 时不该拖垮整个插件
+    imgkit = None
 from HTMLTable import  HTMLTable
+
+# 纯 PIL 表格渲染（同目录 img_table.py）。拿不到就退回 imgkit，不影响加载。
+try:
+    _HERE_DIR = os.path.dirname(os.path.abspath(__file__))
+    if _HERE_DIR not in sys.path:
+        sys.path.insert(0, _HERE_DIR)
+    from img_table import (render_html_table as _render_html_table,
+                           render_html_stack as _render_html_stack,
+                           render_boss_strip as _render_boss_strip)
+except Exception:
+    _render_html_table = None
+    _render_html_stack = None
+    _render_boss_strip = None
+
+
+def _render_html_to(html, path, title=None, **kw):
+    """把 HTMLTable 的 HTML 画成图片。优先 PIL，退回 imgkit。
+
+    html 可以是单个字符串，也可以是列表 —— 列表时按顺序竖向拼接，
+    用于「五只 BOSS 的头部表」+「出刀明细表」画进同一张图。
+    """
+    if _render_html_table is not None:
+        if isinstance(html, (list, tuple)):
+            return _render_html_stack(html, path, title=title, **kw)
+        if title:
+            return _render_html_table(html, path, title=title)
+        return _render_html_table(html, path)
+    if isinstance(html, (list, tuple)):
+        html = ''.join(html)
+    imgkit.from_string(html, path)
+    return path
 
 sv = Service('daidao', bundle='daidao', help_='''
 '''.strip())
@@ -44,28 +80,219 @@ jindu_bg_color="#3e4145"#进度表表格 背景颜色
 jindu_wz_color="#fffffb"#进度表表格 文字颜色
 jindu_bk_color="#d3d7d4"#进度表表格 边框颜色
 '''
+YOBOT_DIR_CANDIDATES = ('yobot_remix-stable', 'yobot')
+
+
+def _pick_yobot_dir():
+    """自动定位 yobot 客户端目录，兼容 yobot / yobot_remix-stable 两种安装。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in YOBOT_DIR_CANDIDATES:
+        base = os.path.abspath(os.path.join(here, '..', name, 'yobot', 'src', 'client'))
+        if os.path.isdir(base):
+            return base
+    return None
+
+
 def get_db_path():
-    if not (os.path.isfile(os.path.abspath(os.path.join(os.path.dirname(__file__), "../"
-                                                        "yobot/yobot/src/client/yobot_data/yobotdata.db"))) or os.access(os.path.abspath(os.path.join(os.path.dirname(__file__), "../"
-                                                                                                                                                      "yobot/yobot/src/client/yobot_data/yobotdata.db")), os.R_OK)):
+    """返回 yobot 数据库路径；兼容 yobotdata.db / yobotdata_new.db。"""
+    base = _pick_yobot_dir()
+    if not base:
         return None
-    db_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../"
-                                           "yobot/yobot/src/client/yobot_data/yobotdata.db"))
-    return db_path
+    data_dir = os.path.join(base, 'yobot_data')
+    for fname in ('yobotdata_new.db', 'yobotdata.db'):
+        p = os.path.join(data_dir, fname)
+        if os.path.isfile(p) and os.access(p, os.R_OK):
+            return p
+    return None
 
 
 def get_web_address():
-    if not os.path.isfile(os.path.abspath(os.path.join(os.path.dirname(__file__), "../"
-                                                       "yobot/yobot/src/client/yobot_data/yobot_config.json"))):
+    base = _pick_yobot_dir()
+    if not base:
         return None
-    config_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../"
-                                               "yobot/yobot/src/client/yobot_data/yobot_config.json"))
-    with open(f'{config_path}', 'r', encoding='utf8')as fp:
+    config_path = os.path.join(base, 'yobot_data', 'yobot_config.json')
+    if not os.path.isfile(config_path):
+        return None
+    with open(config_path, 'r', encoding='utf8') as fp:
         yobot_config = json.load(fp)
     website_suffix = str(yobot_config["public_basepath"])
     port = str(hoshino.config.PORT)
-    web_address = "http://127.0.0.1" + ":" + port + website_suffix
-    return web_address
+    return "http://127.0.0.1" + ":" + port + website_suffix
+
+
+def _hp(challenge):
+    """yobot 新接口把 health_ramain 修正为 health_remain，这里两种都认。"""
+    if 'health_remain' in challenge:
+        return challenge['health_remain']
+    return challenge.get('health_ramain', 0)
+
+
+_CFG_CACHE = {'mtime': None, 'data': None}
+
+
+def _load_yobot_config():
+    """只读加载 yobot_config.json，按 mtime 缓存，改了自动重读。"""
+    base = _pick_yobot_dir()
+    if not base:
+        return None
+    path = os.path.join(base, 'yobot_data', 'yobot_config.json')
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    if _CFG_CACHE['mtime'] != mtime:
+        try:
+            with open(path, 'r', encoding='utf8') as fp:
+                _CFG_CACHE['data'] = json.load(fp)
+            _CFG_CACHE['mtime'] = mtime
+        except Exception:
+            return _CFG_CACHE['data']
+    return _CFG_CACHE['data']
+
+
+def _level_by_cycle(cfg, cycle, server):
+    """复刻 yobot 的 _level_by_cycle：周目落在哪一段，就用第几阶段的血量。"""
+    levels = (cfg.get('level_by_cycle') or {}).get(server, [])
+    if not levels:
+        return 0
+    if cycle < levels[0][0]:      # 周目 0 或负数：按第一阶段算
+        return 0
+    level = 0
+    for lv in levels:
+        if cycle >= lv[0] and cycle <= lv[1]:
+            return level
+        level += 1
+    return level - 1              # 超出最后一段：按最后一段算，不能返回 len
+
+
+
+
+def _advance_boss(cfg, server, cycle, boss):
+    """最后一刀把 BOSS 打死（剩余 0）时，下一次遇到的是同一号的下一个周目。
+
+    1~5 号是并行挑战、不按顺序：39 的 5 号收掉会冒出 40 的 5 号，
+    这时 39 的 1/3/4 号还在场上。所以号不变，只把周目 +1。
+    """
+    try:
+        return int(cycle) + 1, int(boss)
+    except Exception:
+        return int(cycle or 1), int(boss or 1)
+
+
+def _full_hp(gid, boss_num=None, cycle=None):
+    """当前 BOSS 的满血值。
+
+    旧接口的 now_full_health = bossinfo[服务器][阶段][boss号-1]，
+    也就是 yobot_config 里配的血量；statistics/api 不再返回，这里补回来。
+    注意不能拿 clan_group.now_cycle_boss_health —— 那是剩余血量。
+    """
+    cfg = _load_yobot_config()
+    if not cfg:
+        return 0
+    server, boss, _cyc = 'cn', boss_num, cycle
+    try:
+        conn = sqlite3.connect('file:%s?mode=ro' % str(DB_PATH).replace('\\', '/'), uri=True)
+        row = conn.execute(
+            'select game_server, boss_cycle from clan_group where group_id=?', (int(gid),)
+        ).fetchone()
+        if boss is None:
+            r2 = conn.execute(
+                'select boss_num from clan_challenge where gid=? order by cid desc limit 1',
+                (int(gid),)
+            ).fetchone()
+            boss = r2[0] if r2 else 1
+        conn.close()
+        if row:
+            server = row[0] or 'cn'
+            if _cyc is None:
+                _cyc = int(row[1] or 1)
+    except Exception:
+        pass
+    try:
+        stage = _level_by_cycle(cfg, int(_cyc or 1), server)
+        return int(cfg['boss'][server][stage][int(boss) - 1])
+    except Exception:
+        return 0
+
+
+def _yi(n):
+    """按「亿」显示，0 单独处理。"""
+    try:
+        n = float(n)
+    except Exception:
+        return '—'
+    return '%.2f 亿' % (n / 1e8) if n else '—'
+
+
+async def get_boss_rows(gid):
+    """五只 BOSS 各取自己最新的一刀，返回 [周目, 号, 当前血量, 满血, 剩余%]。
+
+    不能只取「最后一刀」——五只是并行的，最后一刀只代表其中一只；
+    也不能假设都在同一个周目（39 的 5 号打死后会冒出 40 的 5 号）。
+    """
+    data = await _fetch_statistics(gid)
+    if not data:
+        return []
+    cfg = _load_yobot_config()
+    if not cfg:
+        return []
+    server = await get_group_sv(gid)
+    latest = {}
+    for ch in (data.get('challenges') or []):
+        bn = ch.get('boss_num')
+        if bn is None:
+            continue
+        key = (ch.get('challenge_pcrdate') or 0,
+               ch.get('challenge_pcrtime') or 0,
+               ch.get('cid') or 0)
+        if bn not in latest or key > latest[bn][0]:
+            latest[bn] = (key, ch)
+    rows = []
+    for bn in range(1, 6):
+        if bn not in latest:
+            continue
+        ch = latest[bn][1]
+        cy = ch.get('cycle') or 1
+        hp = _hp(ch)
+        full = _full_hp(gid, boss_num=bn, cycle=cy)
+        if hp and full:
+            pct = '%.0f%%' % (hp * 100.0 / full)
+        else:
+            pct = '—'
+        rows.append(['%d 周目' % cy, '%d 号' % bn,
+                     '已击杀' if hp == 0 else _yi(hp), _yi(full), pct])
+    return rows
+
+
+def _sl_map(gid):
+    """statistics/api 的 members 只有 nickname/qqid，sl 从 clan_member 只读补回来。"""
+    out = {}
+    try:
+        conn = sqlite3.connect('file:%s?mode=ro' % str(DB_PATH).replace('\\', '/'), uri=True)
+        for qqid, slot in conn.execute(
+            'select qqid, last_save_slot from clan_member where group_id=?', (int(gid),)
+        ):
+            out[int(qqid)] = slot
+        conn.close()
+    except Exception:
+        pass
+    return out
+
+
+async def get_group_sv(gid):
+    """原版直接调用未定义的 get_group_sv，这里补上：优先读库，失败按国服。"""
+    try:
+        conn = sqlite3.connect('file:%s?mode=ro' % str(DB_PATH).replace('\\', '/'), uri=True)
+        row = conn.execute(
+            'select game_server from clan_group where group_id=?', (int(gid),)
+        ).fetchone()
+        conn.close()
+        if row and row[0]:
+            return row[0]
+    except Exception:
+        pass
+    return 'cn'
+
 
 yobot_url = get_web_address()
 if not yobot_url:
@@ -91,14 +318,18 @@ async def get_user_card(bot, group_id, user_id):
 
 
 def get_apikey(gid:str) -> str:
-    # 获取apikey
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute(f'select apikey from clan_group where group_id={gid}')
-    apikey = cur.fetchall()[0][0]
-    cur.close()
-    conn.close()
-    return apikey
+    """只读取 apikey。读不到返回 None（不要空串，免得拼出 code=12 的 URL）。"""
+    try:
+        conn = sqlite3.connect('file:%s?mode=ro' % str(DB_PATH).replace('\\', '/'), uri=True)
+        try:
+            row = conn.execute(
+                'select apikey from clan_group where group_id=?', (int(gid),)
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return None
+    return row[0] if row else None
 
 class RecordDAO:
     def __init__(self, db_path):
@@ -462,6 +693,9 @@ async def kakin(bot, ev: CQEvent):
             owner = dai._get_Daidao_owner(gid,uid)
             if owner ==0:
                 daoz= await get_daoz(gid)
+                if not daoz:
+                    await bot.send(ev, 'yobot 接口没通：群没登记 / apikey 不对 / 会战没开，去 yobot 后台看一眼')
+                    return
                 Zhou = daoz[0]
                 Hao = daoz[1]
                 HP = daoz[2]
@@ -567,6 +801,8 @@ async def search_kakin(bot, ev: CQEvent):
 async def weidao(bot, ev: CQEvent):
     dai = DAICounter()
     gid = ev.group_id
+    if not await _api_ok(bot, ev, gid):
+        return
     daoz= await get_daoz(gid)
     Zhou = daoz[0]
     Hao = daoz[1]
@@ -1006,12 +1242,12 @@ async def clock():
             server = str(await get_group_sv(gid))
         except:
             server = "cn" #获取失败时，转而认定为国服
-        if server == "cn" or "tw":
+        if server in ("cn", "tw"):
             if not now.hour == 5: #每天5点结算
-                return
+                continue
         if server == "jp":
             if not now.hour == 4: #日服每天4点结算
-                return   
+                continue
         umlist = dai._get_SH_uid_list(gid)  
         if umlist !=0:
             for s in range(len(umlist)):
@@ -1040,15 +1276,58 @@ async def clock():
 
 
 
-async def get_dao(gid:str) -> str:
+_API_CACHE = {}
+_API_TTL = 3.0
+
+
+async def _fetch_statistics(gid):
+    """同一条命令里 get_dao/get_dai/get_daotd/get_daoz 各要一次数据。
+
+    原来每个函数都单独请求一次接口，还把 132KB 响应写回插件目录的 data.json
+    （没有任何代码读它）。这里合成一次请求、3 秒内复用，也不再写盘。
+
+    失败一律返回 None，由调用方决定怎么提示。yobot 的 statistics/api 在
+    「群没登记 / 没开 api / apikey 不对」时返回的是 HTTP 200 + 只有 code/message
+    的 JSON（code=20/11/12），直接 data['challenges'] 会 KeyError 到命令无响应。
+    """
+    key = str(gid)
+    now = _time.time()
+    hit = _API_CACHE.get(key)
+    if hit and now - hit[0] < _API_TTL:
+        return hit[1]
+    for k, v in list(_API_CACHE.items()):
+        if now - v[0] > 60:
+            _API_CACHE.pop(k, None)
     apikey = get_apikey(gid)
-    url = f'{yobot_url}clan/{gid}/daidao/api/?apikey={apikey}'
-    session = aiohttp.ClientSession()
-    async with session.get(url) as resp:
-        data = await resp.json()
-    await session.close()  # 在原先代码的前面加上await就没有警告了
-    with open(os.path.join(os.path.dirname(__file__),f"data.json"), "w", encoding='utf-8') as f:
-        f.write(json.dumps(data, indent=4,ensure_ascii=False))
+    if not apikey:
+        return None
+    url = f'{yobot_url}clan/{gid}/statistics/api/?apikey={apikey}'
+    session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5))
+    try:
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json(content_type=None)
+    except Exception:
+        return None
+    finally:
+        await session.close()
+    if not isinstance(data, dict) or data.get('code', 0) != 0:
+        return None
+    _API_CACHE[key] = (now, data)
+    return data
+async def _api_ok(bot, ev, gid):
+    """接口不通时给一句人话，别让命令静默无响应。"""
+    if await _fetch_statistics(gid) is None:
+        await bot.send(ev, 'yobot 接口没通：群没登记 / apikey 不对 / 会战没开，去 yobot 后台看一眼')
+        return False
+    return True
+
+
+async def get_dao(gid:str) -> str:
+    data = await _fetch_statistics(gid)
+    if not data:
+        return {}
     challenges = data['challenges']
     dao = {}
     members = data['members']
@@ -1059,7 +1338,7 @@ async def get_dao(gid:str) -> str:
             num = 1
         else:
             num = 0.5
-        if challenge['health_ramain'] == 0:
+        if _hp(challenge) == 0:
             num = 0.5
         if challenge['behalf'] == None or challenge['behalf'] == challenge['qqid']:
          try:
@@ -1072,14 +1351,9 @@ async def get_dao(gid:str) -> str:
     return dao
 
 async def get_dai(gid:str) -> str:
-    apikey = get_apikey(gid)
-    url = f'{yobot_url}clan/{gid}/daidao/api/?apikey={apikey}'
-    session = aiohttp.ClientSession()
-    async with session.get(url) as resp:
-        data = await resp.json()
-    await session.close()  # 在原先代码的前面加上await就没有警告了
-    with open(os.path.join(os.path.dirname(__file__),f"data.json"), "w", encoding='utf-8') as f:
-        f.write(json.dumps(data, indent=4,ensure_ascii=False))
+    data = await _fetch_statistics(gid)
+    if not data:
+        return {}
     challenges = data['challenges']
     dai = {}
     members = data['members']
@@ -1090,7 +1364,7 @@ async def get_dai(gid:str) -> str:
             num = 1
         else:
             num = 0.5
-        if challenge['health_ramain'] == 0:
+        if _hp(challenge) == 0:
             num = 0.5
         if challenge['damage'] == 0:
             continue
@@ -1107,6 +1381,8 @@ async def get_dai(gid:str) -> str:
 @sv.on_fullmatch('代刀表')
 async def cddqk(bot,ev):
     gid = ev.group_id
+    if not await _api_ok(bot, ev, gid):
+      return
     try:
       dao = await get_dao(gid)
       dai = await get_dai(gid)
@@ -1154,9 +1430,10 @@ async def cddqk(bot,ev):
 
     newdao = ''
 
-    table[1].set_cell_style({
-    'padding': '8px',
-    'font-size': '15px',})
+    if len(table) > 1:          # 会战刚开、还没人出刀时没有数据行
+      table[1].set_cell_style({
+      'padding': '8px',
+      'font-size': '15px',})
     
     for row in table.iter_data_rows():
       introw = float(row[2].value)  
@@ -1167,41 +1444,25 @@ async def cddqk(bot,ev):
     # html的charset='UTF-8'必须加上，否则中午会乱码
     html = "<!DOCTYPE html><html><head><meta charset='UTF-8'></head><body>{0}</body></html>".format(body)
     #tb.add_row([name,str(dao[qq]), str(dai[qq]), str(dao[qq]+dai[qq])])
-    imgkit.from_string(html, DAIDAO_jpg_PATH +'out.jpg')
-    await bot.send(ev,MessageSegment.image(f'file:///{DAIDAO_jpg_PATH}\\out.jpg'))
+    try:
+        _render_html_to(html, DAIDAO_jpg_PATH + 'out_daidao.jpg')
+        await bot.send(ev, MessageSegment.image(f'file:///{DAIDAO_jpg_PATH}\\out_daidao.jpg'))
+    except Exception as _e:
+        sv.logger.error(f'图片渲染失败，降级为文字: {_e}')
+        await bot.send(ev, '图片渲染组件不可用，请先看文字版列表')
     
 @sv.on_prefix(["一穿二"])
 async def ycr(bot, ev):
     args = ev.message.extract_plain_text().split()    
     gid = ev.group_id
-    helpmsg="指令如下：\n 一穿二 剩余时间s 目标时间s boss血量(不填默认当前boss) \ns可不填，w视为万，少于一万自动乘万\n例：一穿二 50 80 1000"
+    helpmsg="指令如下：\n 一穿二 剩余时间s 目标时间s boss血量 \ns可不填，w视为万，少于一万自动乘万\n例：一穿二 50 80 1000"
     if not args:
         await bot.send(ev,  '输入错误！\n'+helpmsg )       
         return
     boss_HP = {}
-    if len(args) != 3 and len(args) != 2:
-        await bot.send(ev,  '输入错误！\n'+helpmsg )
+    if len(args) != 3:
+        await bot.send(ev,  '血量要自己填（现在没有「当前BOSS」了）！\n'+helpmsg )
         return
-    if len(args) == 2:
-        boss_HP[gid] = float(await get_boss_HP(gid))
-        c = float(boss_HP[gid])
-        t = args[0].strip('sS')
-        tt = args[1].strip('sS')
-        t = int(t)
-        tt = int(tt)
-        if tt < 0 or tt > 90 or t < 0 or t > 90:
-           msg = "两个数据的情况下必须都为时间，可以不带s,必须在90s内"+helpmsg
-           await bot.send(ev, msg)
-           return
-        if tt -t <= 20:
-           msg = "已经满足条件,现有时间+20s"
-           await bot.send(ev, msg)
-           return
-        bt = c-(110-tt)*c/(90-t)
-        bt = math.ceil(bt)
-        bt = formatNum(bt)
-        msg = f"boss血量为{c}\n当前剩余{t}s,想让此刀达到{tt}s需要垫{bt}伤害\n"
-        await bot.send(ev, msg)
     if len(args) == 3:
        c = args[2].replace('w', '0000').replace('W', '0000').replace('万', '0000').split(' ')
        c = float(''.join(c))
@@ -1222,7 +1483,7 @@ async def ycr(bot, ev):
        bt = c - (110 - tt) * c / (90 - t)
        bt = math.ceil(bt)
        bt = formatNum(bt)
-       msg = f"boss血量为{c}\n当前剩余{t}s,想让此刀达到{tt}s需要垫{bt}伤害\n"
+       msg = f"boss血量为{int(c)}\n当前剩余{t}s,想让此刀达到{tt}s需要垫{bt}伤害\n"
        await bot.send(ev, msg)     
        
 def formatNum(num):    #伤害万位分割，如1,4567,0000
@@ -1240,11 +1501,11 @@ async def hedao(bot, ev):
     boss_HP={}
     if not args:
         return
-    if len(args) < 2:
+    if len(args) < 3:
+        await bot.send(ev, '血量要自己填（现在没有「当前BOSS」了）：\n'
+                            '合刀 剩余时间 伤害 血量\n例：合刀 150 200 300')
         return
     gid = str(ev['group_id'])
-    if len(args) == 2:
-        boss_HP[gid] = float(await get_boss_HP(gid))
     if len(args) == 3:
         boss_HP[gid] = args[2]
     server = str(await get_group_sv(gid))
@@ -1278,7 +1539,7 @@ async def hedao(bot, ev):
         time2 = math.ceil(time2)
         msg = f"存在可以直接收尾的刀，请确认！刀2直出可补偿{time2}秒"
         await bot.send(ev, msg)
-    if (a+b>c):
+    if (a+b>=c):
         time = ((1-(c-a)/b)*90+bz)
         if time > 90 :
             time = (90)
@@ -1294,14 +1555,9 @@ async def hedao(bot, ev):
         await bot.send(ev, msg)
         
 async def get_daotd(gid:str) -> str:
-     apikey = get_apikey(gid)
-     url = f'{yobot_url}clan/{gid}/daidao/api/?apikey={apikey}'
-     session = aiohttp.ClientSession()
-     async with session.get(url) as resp:
-        data = await resp.json()
-     await session.close()  # 在原先代码的前面加上await就没有警告了
-     with open(os.path.join(os.path.dirname(__file__),f"data.json"), "w", encoding='utf-8') as f:
-        f.write(json.dumps(data, indent=4,ensure_ascii=False))
+     data = await _fetch_statistics(gid)
+     if not data:
+         return {}
      challenges = data['challenges']
      daotd = {}
      daote = {}#测试用，计算已出刀数
@@ -1315,6 +1571,7 @@ async def get_daotd(gid:str) -> str:
      for challenge in challenges:
         if challenge['challenge_pcrdate'] > n:
             n = challenge['challenge_pcrdate'] #得出最近一天
+     slmap = _sl_map(gid)
      for member in members:
        daote[member['qqid']] = 0
        for challenge in challenges:
@@ -1324,7 +1581,7 @@ async def get_daotd(gid:str) -> str:
              cdb = str(challenge['damage'])
              qqid = str(challenge['qqid'])
              ic = str(challenge['is_continue'])
-             hr = str(challenge["health_ramain"])
+             hr = str(_hp(challenge))
              cy = str(challenge["cycle"])
              bn = str(challenge["boss_num"])
              daotdu.append(cdb)
@@ -1338,7 +1595,7 @@ async def get_daotd(gid:str) -> str:
              qqid = str(challenge['qqid'])
              daote[qqid] += 1
              ic = str(challenge['is_continue'])
-             hr = str(challenge["health_ramain"])
+             hr = str(_hp(challenge))
              cy = str(challenge["cycle"])
              bn = str(challenge["boss_num"])
              daotds.append(cdb)
@@ -1348,7 +1605,7 @@ async def get_daotd(gid:str) -> str:
              daotds.append(bn)
              daotds.append("???")             
              daots =challenge['qqid']                  
-       if member['sl']==n:sl=True
+       if slmap.get(member['qqid'])==n:sl=True
        daotdu.append(sl) 
        daotd[member['qqid']] = daotdu             #得出字典下数组：【出刀伤害，是否为补偿刀，boss剩余血量，第几周目，几号boss】
        if daots!='0':
@@ -1363,6 +1620,8 @@ async def get_daotd(gid:str) -> str:
 @sv.on_fullmatch('进度表')                   
 async def cddqkj(bot,ev):                   #由代刀表魔改而来，思路一致：
     gid = ev.group_id
+    if not await _api_ok(bot, ev, gid):
+        return
     dao = await get_daotd(gid)             #get_daotd获取json,将原获取的代刀数变成获取数组,之后分析数组，靠穷举得出所有出刀可能性
     daoz = await get_daoz(gid)            #get_daoz再次读取上面获取的json,获取数组包括(当前周目,boss,剩余血量,总刀数)
     c = daoz[0]                          #未来还有可能完善的地方：json里member并没有公会里没出刀的人，所以没有这一行，意味着第一天看不到谁一刀没出
@@ -1372,7 +1631,8 @@ async def cddqkj(bot,ev):                   #由代刀表魔改而来，思路�
     daozz = daoz[3]                           
     daozs = 90 - daozz
     sl=''
-    table = HTMLTable(caption=f'进度表 已出{daozz}刀,还剩{daozs}刀 当前状态{c}-{b}-({h}/{hz}) 新增指令"提醒未出刀""@公会成员 想说的话"')
+    jd_caption = f'进度表 已出{daozz}刀,还剩{daozs}刀 {c}周目\n新增指令"提醒未出刀""@公会成员 想说的话"'
+    table = HTMLTable(caption='')
     table.append_header_rows((
     ("名字", "第一刀", "", "第二刀", "","第三刀","","是否sl"),))
     table[0][1].attr.colspan = 2
@@ -1380,14 +1640,14 @@ async def cddqkj(bot,ev):                   #由代刀表魔改而来，思路�
     table[0][5].attr.colspan = 2
     ta=table.append_header_rows
     n = 0
-    print('nnnnnnnnnnnnnnnnnnnnnnnnnnn')
     for qq in dao:                                                                          #别问，问就是穷举
         try:
             name = (await bot.get_group_member_info(group_id=ev.group_id,user_id=qq))['card']
             if name == '':name = (await bot.get_group_member_info(group_id=ev.group_id,user_id=qq))['nickname']
         except:
             name = f'qq{qq}'
-        n+=1 
+        n+=1
+        sl = ''            # 每个成员重置，别沿用上一个人的 SL
         if len(dao[qq])==6:        
            cybs1=f'{str(dao[qq][0])}({str(dao[qq][3])}-{str(dao[qq][4])})'
            if dao[qq][5]==False:sl=''
@@ -1432,105 +1692,121 @@ async def cddqkj(bot,ev):                   #由代刀表魔改而来，思路�
            cybs6=f'{str(dao[qq][25])}({str(dao[qq][28])}-{str(dao[qq][29])})'
            if dao[qq][30]==False:sl=''
            if dao[qq][30]==True:sl='用掉了'
-           if dao[qq][10]=="???":sl="未知"
+           if dao[qq][30]=="???":sl="未知"
+        _rows_before = len(table)
         if len(dao[qq])==1:                                                                  #一刀都没出的懒狗
            if dao[qq][0]==False:sl=''
            if dao[qq][0]==True:sl='用掉了'
            if dao[qq][0]=="???":sl="未知"
            ta(((name,'','','','','','',sl),)) 
-           table[n][1].attr.colspan = 2
-           table[n][3].attr.colspan = 2
-           table[n][5].attr.colspan = 2
+           table[-1][1].attr.colspan = 2
+           table[-1][3].attr.colspan = 2
+           table[-1][5].attr.colspan = 2
 
         if len(dao[qq])==6:                                                                  #共出了一刀
            if str(dao[qq][2])== '0':                                                         #第一刀是尾刀
                ta(((name,cybs1,'','','','','',sl),))
-               table[n][3].attr.colspan = 2
-               table[n][5].attr.colspan = 2
+               table[-1][3].attr.colspan = 2
+               table[-1][5].attr.colspan = 2
            else:                                                                             #第一刀是完整刀
                ta(((name,cybs1,'','','','','',sl),))
-               table[n][1].attr.colspan = 2
-               table[n][3].attr.colspan = 2
-               table[n][5].attr.colspan = 2
+               table[-1][1].attr.colspan = 2
+               table[-1][3].attr.colspan = 2
+               table[-1][5].attr.colspan = 2
         if len(dao[qq])==11:                                                                 #共出了两刀
            if str(dao[qq][2])== '0':                                                         #1尾2补
                ta(((name,cybs1,cybs2,'','','','',sl),))
-               table[n][3].attr.colspan = 2
-               table[n][5].attr.colspan = 2
+               table[-1][3].attr.colspan = 2
+               table[-1][5].attr.colspan = 2
            else:                                                                             #第一刀是完整刀
              if str(dao[qq][7])== '0':                                                       #1完2尾
                ta(((name,cybs1,'',cybs2,'','','',sl),))
-               table[n][1].attr.colspan = 2
-               table[n][5].attr.colspan = 2
+               table[-1][1].attr.colspan = 2
+               table[-1][5].attr.colspan = 2
              else:                                                                           #1完2完
                ta(((name,cybs1,'',cybs2,'','','',sl),))
-               table[n][1].attr.colspan = 2
-               table[n][3].attr.colspan = 2
-               table[n][5].attr.colspan = 2
+               table[-1][1].attr.colspan = 2
+               table[-1][3].attr.colspan = 2
+               table[-1][5].attr.colspan = 2
         if len(dao[qq])==16:                                                                 #共出了三刀
            if str(dao[qq][2])== '0':
               if str(dao[qq][12])== '0':                                                     #1尾2补3尾 
                ta(((name,cybs1,cybs2,cybs3,'','','',sl),))
-               table[n][5].attr.colspan = 2
+               table[-1][5].attr.colspan = 2
               else:                                                                          #1尾2补3完
                ta(((name,cybs1,cybs2,cybs3,'','','',sl),))
-               table[n][3].attr.colspan = 2
-               table[n][5].attr.colspan = 2
+               table[-1][3].attr.colspan = 2
+               table[-1][5].attr.colspan = 2
            else:
               if str(dao[qq][7])== '0':                                                      #1完2尾3补
                 ta(((name,cybs1,'',cybs2,cybs3,'','',sl),))
-                table[n][1].attr.colspan = 2
-                table[n][5].attr.colspan = 2
+                table[-1][1].attr.colspan = 2
+                table[-1][5].attr.colspan = 2
               else:                                                                          #1完2完3尾
                 if str(dao[qq][12])== '0':
                   ta(((name,cybs1,'',cybs2,'',cybs3,'',sl),))
-                  table[n][1].attr.colspan = 2 
-                  table[n][3].attr.colspan = 2
+                  table[-1][1].attr.colspan = 2 
+                  table[-1][3].attr.colspan = 2
                 else:                                                                        #1完2完3完
                    ta(((name,cybs1,'',cybs2,'',cybs3,'',sl),))
-                   table[n][1].attr.colspan = 2
-                   table[n][3].attr.colspan = 2
-                   table[n][5].attr.colspan = 2
+                   table[-1][1].attr.colspan = 2
+                   table[-1][3].attr.colspan = 2
+                   table[-1][5].attr.colspan = 2
         if len(dao[qq])==21:                                                                 #共出了四刀
            if str(dao[qq][2])== '0':
               if str(dao[qq][12])== '0':                                                     #1尾2补3尾4补
                ta(((name,cybs1,cybs2,cybs3,cybs4,'','',sl),))
-               table[n][5].attr.colspan = 2
+               table[-1][5].attr.colspan = 2
               else: 
                  if str(dao[qq][17])== '0':                                                  #1尾2补3完4尾
                    ta(((name,cybs1,cybs2,cybs3,'',cybs4,'',sl),))
-                   table[n][3].attr.colspan = 2
+                   table[-1][3].attr.colspan = 2
                  else:                                                                       #1尾2补3完4完
                      ta(((name,cybs1,cybs2,cybs3,'',cybs4,'',sl),))
-                     table[n][3].attr.colspan = 2
-                     table[n][5].attr.colspan = 2
+                     table[-1][3].attr.colspan = 2
+                     table[-1][5].attr.colspan = 2
            else:
               if str(dao[qq][7])== '0':                                                      #1完2尾3补4尾
                  if str(dao[qq][17])== '0':
                    ta(((name,cybs1,'',cybs2,cybs3,cybs4,'',sl),)) 
-                   table[n][1].attr.colspan = 2
+                   table[-1][1].attr.colspan = 2
                  else:                                                                       #1完2尾3补4完
                    ta(((name,cybs1,'',cybs2,cybs3,cybs4,'',sl),)) 
-                   table[n][1].attr.colspan = 2
-                   table[n][5].attr.colspan = 2
+                   table[-1][1].attr.colspan = 2
+                   table[-1][5].attr.colspan = 2
               else:                                                                          #1完2完3尾4补
                    ta(((name,cybs1,'',cybs2,'',cybs3,cybs4,sl),))
-                   table[n][1].attr.colspan = 2
-                   table[n][3].attr.colspan = 2
+                   table[-1][1].attr.colspan = 2
+                   table[-1][3].attr.colspan = 2
         if len(dao[qq])==26:                                                                 #共出了五刀
            if str(dao[qq][22]) == '0' and str(dao[qq][21]) == 'False':                       #1尾2补3尾4补5尾
                    ta(((name,cybs1,cybs2,cybs3,cybs4,cybs5,'',sl),))
            if str(dao[qq][22]) != '0' and str(dao[qq][21])== 'False':                        #1尾2补3尾4补5完
                    ta(((name,cybs1,cybs2,cybs3,cybs4,cybs5,'',sl),))
-                   table[n][5].attr.colspan = 2
+                   table[-1][5].attr.colspan = 2
            if str(dao[qq][12])!= '0' and str(dao[qq][11])== 'False':                         #1尾2补3完4尾5补
                    ta(((name,cybs1,cybs2,cybs3,'',cybs4,cybs5,sl),))
-                   table[n][3].attr.colspan = 2
+                   table[-1][3].attr.colspan = 2
            if str(dao[qq][2])!= '0' and str(dao[qq][1])== 'False':                           #1完2尾3补4尾5补
                    ta(((name,cybs1,'',cybs2,cybs3,cybs4,cybs5,sl),))
-                   table[n][1].attr.colspan = 2
+                   table[-1][1].attr.colspan = 2
         if len(dao[qq])==31:                                                                 #1尾2补3尾4补5尾6补
                    ta(((name,cybs1,cybs2,cybs3,cybs4,cybs5,cybs6,sl),))
+
+        # 兜底：上面的 if 链只穷举了部分刀型组合（比如五刀全完整就一个都不命中），
+        # 命中不到时补一行通用格式，否则这个人会从表里消失、整表跟着错位。
+        if len(table) == _rows_before:
+            _cells = [name]
+            for _i in range(0, max(len(dao[qq]) - 1, 0), 5):
+                _dmg, _ic, _hr, _cy, _bn = dao[qq][_i:_i + 5]
+                _cells.append('%s(%s-%s)' % (_dmg, _cy, _bn))
+            while len(_cells) < 7:
+                _cells.append('')
+            ta((tuple(_cells[:7]) + (sl,),))
+        elif len(table) - _rows_before > 1:
+            # 同时命中多个 if 时只留第一行，避免一个人出现两行
+            del table[_rows_before + 1:]
+
 
     table.caption.set_style({
     'font-size': '30px',
@@ -1560,47 +1836,77 @@ async def cddqkj(bot,ev):                   #由代刀表魔改而来，思路�
     body = table.to_html()
     # html的charset='UTF-8'必须加上，否则中午会乱码
     html = "<!DOCTYPE html><html><head><meta charset='UTF-8'></head><body>{0}</body></html>".format(body)
-    imgkit.from_string(html, DAIDAO_jpg_PATH +'out.jpg')
-    await bot.send(ev,MessageSegment.image(f'file:///{DAIDAO_jpg_PATH}\\out.jpg'))
+    try:
+        _rows = await get_boss_rows(gid)
+        _items = []
+        if _rows:
+            def _strip(W, _r=_rows):
+                _rs = []
+                for _cyc, _bn, _hp, _full, _pct in _r:
+                    _p = None if str(_pct).strip() in ('—', '-', '') else int(str(_pct).replace('%', ''))
+                    _rs.append((_cyc, _bn, _hp, _full, _p))
+                return _render_boss_strip(_rs, W)
+            _items.append(_strip)
+        html = _items + [html]
+        _render_html_to(html, DAIDAO_jpg_PATH + 'out_jindu.jpg', title=jd_caption,
+                        title_gap=0, gaps=[0])
+        await bot.send(ev, MessageSegment.image(f'file:///{DAIDAO_jpg_PATH}\\out_jindu.jpg'))
+    except Exception as _e:
+        sv.logger.error(f'图片渲染失败，降级为文字: {_e}')
+        _txt = []
+        try:
+            for _cyc, _bn, _hp, _full, _pct in _rows:
+                _txt.append(f'{_bn}号 {_cyc}周目 {_hp} / {_full} {_pct}')
+        except Exception:
+            pass
+        if _txt:
+            await bot.send(ev, '图片渲染组件不可用，进度如下：\n' + '\n'.join(_txt))
+        else:
+            await bot.send(ev, '图片渲染组件不可用，请先看文字版列表')
     
 async def get_boss_HP(gid:str) -> str:
-
-    apikey = get_apikey(gid)
-    url = f'{yobot_url}clan/{gid}/daidao/api/?apikey={apikey}'
-    session = aiohttp.ClientSession()
-    async with session.get(url) as resp:
-        data = await resp.json()
-        if  data["challenges"]!=[]:
-            boss_hp = data["challenges"][-1]["health_ramain"]  # 获取最后一刀的boss血量
-        else:
-            boss_hp=6000000
-        if boss_hp == 0:
-           boss_hp=data["groupinfo"][-1]["now_full_health"]
-    await session.close()  # 在原先代码的前面加上await就没有警告了
+    data = await _fetch_statistics(gid)
+    if not data:
+        return 0
+    if data["challenges"]!=[]:
+        _last = max(data["challenges"],
+                    key=lambda c: (c.get("challenge_pcrdate") or 0,
+                                   c.get("challenge_pcrtime") or 0))
+        boss_hp = _hp(_last)  # 获取最后一刀的boss血量
+        if boss_hp == 0:                       # 已收掉，当前打的是下一只
+            _cfg = _load_yobot_config()
+            _sv = await get_group_sv(gid)
+            _c, _b = _advance_boss(_cfg, _sv, _last["cycle"], _last["boss_num"])
+            boss_hp = _full_hp(gid, boss_num=_b, cycle=_c)
+    else:
+        boss_hp = _full_hp(gid, boss_num=1, cycle=1) or 6000000
     return boss_hp
         
 async def get_daoz(gid:str) -> str:                  
-    apikey = get_apikey(gid)
-    url = f'{yobot_url}clan/{gid}/daidao/api/?apikey={apikey}'
-    session = aiohttp.ClientSession()
-    async with session.get(url) as resp:
-        data = await resp.json()
-    await session.close()  # 在原先代码的前面加上await就没有警告了
-    with open(os.path.join(os.path.dirname(__file__),f"data.json"), "w", encoding='utf-8') as f:
-        f.write(json.dumps(data, indent=4,ensure_ascii=False))
+    data = await _fetch_statistics(gid)
+    if not data:
+        return None
     challenges = data['challenges']
     daoz = {}  #提取每人刀数
     shuju = []#返一个数组回去包括(周目,boss,剩余血量,总刀数,完整血量）,一次性调用完
     n =0   #天
     if  data["challenges"]!=[]:
-     c = data["challenges"][-1]["cycle"]          #周目
-     b = data["challenges"][-1]["boss_num"]       #boss
-     h = data["challenges"][-1]["health_ramain"]  #剩余血量
+     _last = max(data["challenges"],
+                 key=lambda c: (c.get("challenge_pcrdate") or 0,
+                                c.get("challenge_pcrtime") or 0))
+     c = _last["cycle"]          #周目
+     b = _last["boss_num"]       #boss
+     h = _hp(_last)  #剩余血量
+     if h == 0:                                     # 已收掉，当前是下一只
+      _cfg = _load_yobot_config()
+      _sv = await get_group_sv(gid)
+      c, b = _advance_boss(_cfg, _sv, c, b)
+      h = _full_hp(gid, boss_num=b, cycle=c)
     else:
      c=1
      b=1
-     h=6000000
-    nfh=data["groupinfo"][-1]["now_full_health"]
+     h=_full_hp(gid, boss_num=b, cycle=c) or 6000000
+    nfh=_full_hp(gid, boss_num=b, cycle=c)
     daozz = 0                                    #当天总刀数
     members = data['members']
     for challenge in challenges:
@@ -1614,7 +1920,7 @@ async def get_daoz(gid:str) -> str:
             num = 1
         else:
             num = 0.5
-        if challenge['health_ramain'] == 0:
+        if _hp(challenge) == 0:
             num = 0.5
         try:           
            daoz[challenge['qqid']] += num
@@ -1635,6 +1941,8 @@ async def txwcd(bot,ev):                   #由代刀表魔改而来，思路一
     gid = ev.group_id
     if not hoshino.priv.check_priv(ev, hoshino.priv.ADMIN):
         await bot.send(ev,message = '仅限管理可用',at_sender = True)
+        return
+    if not await _api_ok(bot, ev, gid):
         return
     dao = await get_daotd(gid)  
     msgTX = "未出完刀的来出刀了:\n"
